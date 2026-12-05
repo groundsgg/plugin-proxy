@@ -224,7 +224,7 @@ the originating proxy's snapshot. This cache only controls the visual indicator.
 | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | `NATS_URL`             | broker for `proxy.system.*` / `proxy.transfer.*` (default `nats://nats.infra:4222`)                                                       |
 | `PROXY_ID`             | this proxy's identity, recorded in a player's session — must differ per proxy (`velocity`, `velocity-2`)                                  |
-| `GROUNDS_ENVIRONMENT`  | edition snapshot scope shared by all proxies in the same environment, e.g. `stage`                                                       |
+| `GROUNDS_ENVIRONMENT`  | edition snapshot scope shared by all proxies in the same environment, e.g. `stage`                                                        |
 | `GROUNDS_TOKEN_FILE`   | projected SA-token, presented as the NATS bearer and as the service-config gRPC bearer (default `/var/run/secrets/grounds/token`)         |
 | `CONFIG_SERVICE_URL`   | service-config contract target, e.g. `service-config:9000`. **Unset disables `/motd` entirely** and Velocity's own MOTD is served         |
 | `CONFIG_GRPC_TARGET`   | Legacy fallback for deployments that have not migrated to `CONFIG_SERVICE_URL`                                                            |
@@ -280,3 +280,34 @@ Published on tag as `gg.grounds:plugin-proxy-api` (consume this) and `plugin-pro
 Welcome bitmap icons use `grounds:welcome` U+E400/U+E401/U+E402. Set `WELCOME_FONT_PACK_SHA1S` to the verified platform-pack hashes containing these glyphs and restrict `HUD_FONT_PACK_SHA1S` to that same set. Icons remain disabled unless every HUD-ready hash is covered; unknown packs show plain labels. Existing chat, sidebar and HUD pack allowlists must include a newly activated platform pack as appropriate.
 
 The welcome can use the original full Grounds logo with floating stones. Only enable WELCOME_LOGO_PACK_SHA1S for HUD-approved hashes containing U+E403; otherwise the existing compact wordmark remains. Its40px artwork reserves more rows; with Voice help the block ends in normal-height text and still fits ten closed-chat rows. Voice copy and Install use the same sand-coloured bullet as the bossbar.
+
+## Discord account linking
+
+`/discord link` creates your one-time linking code; enter it on the Grounds
+Discord server with `/link code:...`, then confirm the displayed Discord
+identity in Minecraft. `/discord link CODE` accepts a code created on Discord;
+final confirmation stays in the original Discord reply. `/discord status` reads
+your connection and current role state. Connection removal is available in the
+Hub. Codes and limits are enforced centrally by `service-account`.
+
+Set `ACCOUNT_API_URL` to the internal account-service base URL. The projected
+`GROUNDS_TOKEN_FILE` must have the `grounds-services` audience, and the proxy
+ServiceAccount subject must be allowed in `ACCOUNT_DISCORD_PROXY_SUBJECTS` in
+`service-account`. Without the API URL, the command reports unavailable rather
+than creating local connections. The optional `ACCOUNT_DISCORD_EVENTS_SUBJECT`
+is the environment-scoped NATS hint subject shared with the account service.
+
+The API verifies the authenticated Minecraft UUID against Keycloak; names are
+labels only. Each proxy sends localized feedback only to its current local
+session. In-flight requests recheck that session before delivery. A proxy
+change resumes the persistent pending request after login. Three-second polling
+of observed requests recovers missed hints without repeatedly prompting for the
+same status. Limits do not depend on the proxy. The controller tests exercise
+proxy changes and shared account state; running cross-proxy/client acceptance
+remains part of deployment verification.
+
+Login-time discovery retries with bounded backoff after an account-service outage
+or a full local executor. Optional NATS subscription failures keep REST and
+polling available. Historical completed requests are checked against the current
+connection before reporting a connected account. Old cancel buttons cannot
+remove observation of a newer request.

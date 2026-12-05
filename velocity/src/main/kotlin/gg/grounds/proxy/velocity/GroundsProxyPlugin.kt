@@ -42,6 +42,10 @@ import gg.grounds.proxy.velocity.command.ProxyDebugCommand
 import gg.grounds.proxy.velocity.command.RegionCommand
 import gg.grounds.proxy.velocity.command.WhereAmICommand
 import gg.grounds.proxy.velocity.command.WhereAmIGlyphs
+import gg.grounds.proxy.velocity.discord.DiscordCommand
+import gg.grounds.proxy.velocity.discord.DiscordHintBus
+import gg.grounds.proxy.velocity.discord.DiscordProxyIntegration
+import gg.grounds.proxy.velocity.discord.HttpDiscordProxyApi
 import gg.grounds.proxy.velocity.handler.NatsHandler
 import gg.grounds.proxy.velocity.listener.LobbyCountsListener
 import gg.grounds.proxy.velocity.listener.ProxyHopListener
@@ -205,6 +209,7 @@ constructor(private val proxy: ProxyServer, private val logger: Logger) {
             javaClass.classLoader,
             systemRenderer = VelocitySystemMessages.renderer,
         )
+    private var discord: DiscordProxyIntegration? = null
     private lateinit var natsHandler: NatsHandler
     private val crossProxySubscriptions = mutableListOf<Subscription>()
 
@@ -307,6 +312,44 @@ constructor(private val proxy: ProxyServer, private val logger: Logger) {
             System.getenv("GROUNDS_LOBBY_SERVER_PREFIX")?.trim()?.takeIf(String::isNotEmpty)
                 ?: "lobby"
         val region = { RegionCatalog.currentCode() }
+        System.getenv("ACCOUNT_API_URL")
+            ?.takeIf { it.isNotBlank() }
+            ?.let { address ->
+                try {
+                    val api =
+                        HttpDiscordProxyApi(URI.create(address)) {
+                            Files.readString(
+                                    Path.of(
+                                        System.getenv("GROUNDS_TOKEN_FILE")
+                                            ?: "/var/run/secrets/grounds/token"
+                                    )
+                                )
+                                .trim()
+                        }
+                    discord =
+                        DiscordProxyIntegration(
+                            proxy,
+                            messages,
+                            DiscordHintBus { subject, handler ->
+                                val sub = natsHandler.subscribe(subject, handler)
+                                AutoCloseable { natsHandler.unsubscribe(sub) }
+                            },
+                            api,
+                            System.getenv("ACCOUNT_DISCORD_EVENTS_SUBJECT"),
+                            hintFailure = { reason ->
+                                logger.warn(
+                                    "Discord hints unavailable (component=discord, reason={})",
+                                    reason,
+                                )
+                            },
+                        )
+                } catch (error: Exception) {
+                    logger.warn(
+                        "Discord account integration disabled (component=discord, reason=invalid_configuration)"
+                    )
+                }
+            }
+        proxy.commandManager.register("discord", DiscordCommand(discord?.controller, messages))
         proxy.commandManager.register("online", OnlineCommand(service, messages))
         proxy.commandManager.register(
             "region",
@@ -670,6 +713,7 @@ constructor(private val proxy: ProxyServer, private val logger: Logger) {
 
     @Subscribe
     fun onLogin(event: PostLoginEvent) {
+        discord?.controller?.resume(event.player.uniqueId)
         bedrockRoster?.refresh()
         tabList?.refresh(event.player)
         lookUpParty(event.player.uniqueId)
@@ -714,6 +758,8 @@ constructor(private val proxy: ProxyServer, private val logger: Logger) {
 
     @Subscribe
     fun onShutdown(event: ProxyShutdownEvent) {
+        discord?.close()
+        discord = null
         welcome?.close()
         announcementSync?.close()
         announcementPoll?.cancel()
