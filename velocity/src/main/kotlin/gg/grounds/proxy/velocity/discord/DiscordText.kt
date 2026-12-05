@@ -8,6 +8,7 @@ enum class DiscordText(
     override val id: String,
     override val level: SystemLevel = SystemLevel.INFO,
 ) : SystemMessageKey {
+    ACCOUNT_REQUIRED("discord.account-required", SystemLevel.ERROR),
     SERVER("discord.server"),
     PLAYER_ONLY("discord.player-only", SystemLevel.ERROR),
     USAGE("discord.usage"),

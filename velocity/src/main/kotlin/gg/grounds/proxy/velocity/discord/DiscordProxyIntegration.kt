@@ -3,8 +3,6 @@ package gg.grounds.proxy.velocity.discord
 import com.google.gson.JsonParser
 import com.velocitypowered.api.proxy.ProxyServer
 import gg.grounds.i18n.Translations
-import gg.grounds.proxy.velocity.handler.NatsHandler
-import io.nats.client.Subscription
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
@@ -13,13 +11,22 @@ import java.util.concurrent.TimeUnit
 import net.kyori.adventure.text.event.ClickEvent
 import net.kyori.adventure.text.event.HoverEvent
 
+fun interface DiscordHintBus {
+    fun subscribe(subject: String, handler: (String) -> Unit): AutoCloseable
+}
+
 /** Each proxy observes only its current players. Switching proxies resumes shared API state. */
 class DiscordProxyIntegration(
     private val proxy: ProxyServer,
     private val messages: Translations,
-    private val nats: NatsHandler,
+    private val hints: DiscordHintBus,
     private val api: DiscordProxyApi,
     subject: String?,
+    private val poller: java.util.concurrent.ScheduledExecutorService =
+        Executors.newSingleThreadScheduledExecutor(
+            Thread.ofPlatform().name("discord-account-poll").factory()
+        ),
+    private val hintFailure: (String) -> Unit = {},
 ) : AutoCloseable {
     private val workers =
         ThreadPoolExecutor(
@@ -31,32 +38,32 @@ class DiscordProxyIntegration(
             Thread.ofPlatform().name("discord-account-", 0).factory(),
             ThreadPoolExecutor.AbortPolicy(),
         )
-    private val poller =
-        Executors.newSingleThreadScheduledExecutor(
-            Thread.ofPlatform().name("discord-account-poll").factory()
-        )
     val controller = DiscordLinkController(api, ::viewer, workers)
-    private var subscription: Subscription? = null
+    private var subscription: AutoCloseable? = null
 
     init {
         poller.scheduleWithFixedDelay({ runCatching { controller.poll() } }, 3, 3, TimeUnit.SECONDS)
-        if (!subject.isNullOrBlank())
-            subscription =
-                nats.subscribe(subject) { body ->
-                    if (body.length <= 4096)
-                        runCatching {
-                            val hint = JsonParser.parseString(body).asJsonObject
-                            if (
-                                hint["kind"]?.asString == "link_request" &&
-                                    hint["playerId"]?.isJsonPrimitive == true
-                            ) {
-                                controller.hint(
-                                    UUID.fromString(hint["playerId"].asString),
-                                    UUID.fromString(hint["requestId"].asString),
-                                )
+        try {
+            if (!subject.isNullOrBlank())
+                subscription =
+                    hints.subscribe(subject) { body ->
+                        if (body.length <= 4096)
+                            runCatching {
+                                val hint = JsonParser.parseString(body).asJsonObject
+                                if (
+                                    hint["kind"]?.asString == "link_request" &&
+                                        hint["playerId"]?.isJsonPrimitive == true
+                                ) {
+                                    controller.hint(
+                                        UUID.fromString(hint["playerId"].asString),
+                                        UUID.fromString(hint["requestId"].asString),
+                                    )
+                                }
                             }
-                        }
-                }
+                    }
+        } catch (error: Exception) {
+            hintFailure("subscription_failed")
+        }
         proxy.allPlayers.forEach { controller.resume(it.uniqueId) }
     }
 
@@ -86,7 +93,11 @@ class DiscordProxyIntegration(
     }
 
     override fun close() {
-        subscription?.let { nats.unsubscribe(it) }
+        try {
+            subscription?.close()
+        } catch (error: Exception) {
+            hintFailure("unsubscribe_failed")
+        }
         poller.shutdownNow()
         workers.shutdownNow()
         api.close()

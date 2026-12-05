@@ -305,3 +305,9 @@ of observed requests recovers missed hints without repeatedly prompting for the
 same status. Limits do not depend on the proxy. The controller tests exercise
 proxy changes and shared account state; running cross-proxy/client acceptance
 remains part of deployment verification.
+
+Login-time discovery retries with bounded backoff after an account-service outage
+or a full local executor. Optional NATS subscription failures keep REST and
+polling available. Historical completed requests are checked against the current
+connection before reporting a connected account. Old cancel buttons cannot
+remove observation of a newer request.

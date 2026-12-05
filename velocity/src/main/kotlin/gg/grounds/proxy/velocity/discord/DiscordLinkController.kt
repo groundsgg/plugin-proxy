@@ -10,10 +10,12 @@ class DiscordLinkController(
     private val api: DiscordProxyApi,
     private val viewer: (UUID) -> DiscordViewer?,
     private val executor: Executor,
+    private val clock: java.time.Clock = java.time.Clock.systemUTC(),
 ) {
     private data class Watch(val id: UUID, val status: String)
 
     private val watches = ConcurrentHashMap<UUID, Watch>()
+    private val discoveries = ConcurrentHashMap<UUID, java.time.Instant>()
     private val inFlight = ConcurrentHashMap.newKeySet<UUID>()
 
     fun execute(player: UUID, arguments: List<String>) =
@@ -62,7 +64,7 @@ class DiscordLinkController(
                         send(player, DiscordReply(DiscordText.USAGE))
                     else {
                         val link = api.confirm(player, id)
-                        watches.remove(player)
+                        forget(player, id)
                         connected(player, link)
                     }
                 }
@@ -75,7 +77,7 @@ class DiscordLinkController(
                         send(player, DiscordReply(DiscordText.USAGE))
                     else {
                         api.cancel(player, id)
-                        watches.remove(player)
+                        forget(player, id)
                         send(player, DiscordReply(DiscordText.CANCELLED))
                     }
                 }
@@ -83,11 +85,35 @@ class DiscordLinkController(
             }
         }
 
-    fun resume(player: UUID) =
-        submit(player, true) { api.current(player)?.let { show(player, it) } }
+    fun resume(player: UUID) {
+        discoveries[player] = clock.instant()
+        discover(player)
+    }
+
+    private fun discover(player: UUID) {
+        val due = discoveries[player] ?: return
+        if (due.isAfter(clock.instant())) return
+        if (viewer(player) == null) {
+            discoveries.remove(player, due)
+            return
+        }
+        val next = clock.instant().plusSeconds(30)
+        if (!discoveries.replace(player, due, next)) return
+        submit(player, true) {
+            val current = api.current(player)
+            if (current != null && watches[player] != Watch(current.id, current.status))
+                show(player, current)
+            discoveries.remove(player, next)
+        }
+    }
 
     fun poll() {
+        discoveries.keys.forEach(::discover)
         watches.forEach { (player, watch) -> check(player, watch) }
+    }
+
+    private fun forget(player: UUID, id: UUID) {
+        watches.computeIfPresent(player) { _, watch -> if (watch.id == id) null else watch }
     }
 
     fun hint(player: UUID, request: UUID) {
@@ -126,6 +152,23 @@ class DiscordLinkController(
     }
 
     private fun show(player: UUID, request: DiscordLinkRequest) {
+        if (request.status == "CONNECTED") {
+            val current = api.connection(player)
+            forget(player, request.id)
+            if (current.discordId != null) connected(player, current)
+            else {
+                if (current.cleanupPending) send(player, DiscordReply(DiscordText.CLEANUP))
+                send(
+                    player,
+                    DiscordReply(
+                        DiscordText.NOT_LINKED,
+                        command = "/discord link",
+                        hint = DiscordText.LINK,
+                    ),
+                )
+            }
+            return
+        }
         watches[player] = Watch(request.id, request.status)
         when (request.status) {
             "WAITING" -> {
@@ -221,11 +264,13 @@ class DiscordLinkController(
                 try {
                     action()
                 } catch (error: DiscordApiFailure) {
+                    if (error.code == "grounds_account_required") discoveries.remove(player)
                     if (!silent)
                         send(
                             player,
                             DiscordReply(
                                 when (error.code) {
+                                    "grounds_account_required" -> DiscordText.ACCOUNT_REQUIRED
                                     "invalid_link_code" -> DiscordText.INVALID_CODE
                                     "link_expired" -> DiscordText.EXPIRED
                                     "link_rate_limited" -> DiscordText.RATE_LIMITED

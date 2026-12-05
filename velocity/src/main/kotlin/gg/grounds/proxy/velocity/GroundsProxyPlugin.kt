@@ -43,6 +43,7 @@ import gg.grounds.proxy.velocity.command.RegionCommand
 import gg.grounds.proxy.velocity.command.WhereAmICommand
 import gg.grounds.proxy.velocity.command.WhereAmIGlyphs
 import gg.grounds.proxy.velocity.discord.DiscordCommand
+import gg.grounds.proxy.velocity.discord.DiscordHintBus
 import gg.grounds.proxy.velocity.discord.DiscordProxyIntegration
 import gg.grounds.proxy.velocity.discord.HttpDiscordProxyApi
 import gg.grounds.proxy.velocity.handler.NatsHandler
@@ -329,9 +330,18 @@ constructor(private val proxy: ProxyServer, private val logger: Logger) {
                         DiscordProxyIntegration(
                             proxy,
                             messages,
-                            natsHandler,
+                            DiscordHintBus { subject, handler ->
+                                val sub = natsHandler.subscribe(subject, handler)
+                                AutoCloseable { natsHandler.unsubscribe(sub) }
+                            },
                             api,
                             System.getenv("ACCOUNT_DISCORD_EVENTS_SUBJECT"),
+                            hintFailure = { reason ->
+                                logger.warn(
+                                    "Discord hints unavailable (component=discord, reason={})",
+                                    reason,
+                                )
+                            },
                         )
                 } catch (error: Exception) {
                     logger.warn(

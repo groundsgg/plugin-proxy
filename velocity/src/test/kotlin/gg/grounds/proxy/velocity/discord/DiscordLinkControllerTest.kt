@@ -83,6 +83,85 @@ class DiscordLinkControllerTest {
         assertFalse(first[player]!!.replies.any { it.key == DiscordText.CONNECTED })
     }
 
+    @Test
+    fun `failed initial resume retries after backoff without repeating confirmation`() {
+        first[player] = Viewer()
+        api.pending =
+            DiscordLinkRequest(
+                id,
+                "MINECRAFT",
+                "AWAITING_CONFIRMATION",
+                Instant.now().plusSeconds(300),
+                "123456789012345678",
+                "lukas.discord",
+            )
+        api.failCurrent = 1
+        val clock = TestClock()
+        val controller = DiscordLinkController(api, { first[it] }, Executor { it.run() }, clock)
+        controller.resume(player)
+        controller.poll()
+        assertEquals(1, api.currentCalls)
+        clock.now = clock.now.plusSeconds(30)
+        controller.poll()
+        controller.poll()
+        assertEquals(1, first[player]!!.replies.count { it.key == DiscordText.CONFIRM })
+    }
+
+    @Test
+    fun `an old cancel leaves a newer request watched`() {
+        first[player] = Viewer()
+        val controller = controller(first)
+        controller.execute(player, listOf("link"))
+        controller.execute(player, listOf("cancel", id.toString()))
+        api.challengeId = UUID.randomUUID()
+        controller.execute(player, listOf("link"))
+        controller.execute(player, listOf("cancel", id.toString()))
+        api.pending =
+            api.pending!!.copy(
+                status = "AWAITING_CONFIRMATION",
+                discordId = "123456789012345678",
+                discordName = "lukas.discord",
+            )
+        controller.poll()
+        assertEquals(1, first[player]!!.replies.count { it.key == DiscordText.CONFIRM })
+    }
+
+    @Test
+    fun `a historically confirmed request does not override a current unlink`() {
+        first[player] = Viewer()
+        val controller = controller(first)
+        controller.execute(player, listOf("link"))
+        api.pending =
+            api.pending!!.copy(
+                status = "CONNECTED",
+                discordId = "123456789012345678",
+                discordName = "lukas.discord",
+            )
+        controller.poll()
+        assertFalse(first[player]!!.replies.any { it.key == DiscordText.CONNECTED })
+        assertEquals(DiscordText.NOT_LINKED, first[player]!!.replies.last().key)
+    }
+
+    @Test
+    fun `both link forms explain missing Grounds account setup`() {
+        first[player] = Viewer()
+        api.accountMissing = true
+        val controller = controller(first)
+        controller.execute(player, listOf("link"))
+        controller.execute(player, listOf("link", "ABC123"))
+        assertEquals(2, first[player]!!.replies.count { it.key == DiscordText.ACCOUNT_REQUIRED })
+    }
+
+    private class TestClock : java.time.Clock() {
+        var now = Instant.parse("2026-12-05T20:00:00Z")
+
+        override fun instant() = now
+
+        override fun getZone() = java.time.ZoneOffset.UTC
+
+        override fun withZone(zone: java.time.ZoneId) = this
+    }
+
     private class Viewer : DiscordViewer {
         override val name = "Lukas"
         val replies = mutableListOf<DiscordReply>()
@@ -96,27 +175,44 @@ class DiscordLinkControllerTest {
         var pending: DiscordLinkRequest? = null
         var confirmingPlayer: UUID? = null
         var failConfirm = false
+        var failCurrent = 0
+        var currentCalls = 0
+        var accountMissing = false
+        var challengeId = id
 
-        override fun connection(player: UUID) = DiscordAccountView(null, null, null, false)
+        override fun connection(player: UUID): DiscordAccountView {
+            if (accountMissing) throw DiscordApiFailure("grounds_account_required")
+            return DiscordAccountView(null, null, null, false)
+        }
 
-        override fun current(player: UUID) = pending
+        override fun current(player: UUID): DiscordLinkRequest? {
+            currentCalls++
+            if (failCurrent > 0) {
+                failCurrent--
+                throw DiscordApiFailure("account_unavailable")
+            }
+            return pending
+        }
 
         override fun request(player: UUID, request: UUID) = pending!!
 
         override fun start(player: UUID): DiscordLinkChallenge {
             pending =
                 DiscordLinkRequest(
-                    id,
+                    challengeId,
                     "MINECRAFT",
                     "WAITING",
                     Instant.now().plusSeconds(300),
                     null,
                     null,
                 )
-            return DiscordLinkChallenge(id, "CODE123456", pending!!.expiresAt)
+            return DiscordLinkChallenge(challengeId, "CODE123456", pending!!.expiresAt)
         }
 
-        override fun accept(player: UUID, code: String) = pending!!
+        override fun accept(player: UUID, code: String): DiscordLinkRequest {
+            if (accountMissing) throw DiscordApiFailure("grounds_account_required")
+            return pending!!
+        }
 
         override fun confirm(player: UUID, request: UUID): DiscordAccountView {
             if (failConfirm) throw DiscordApiFailure("account_unavailable")
@@ -126,7 +222,7 @@ class DiscordLinkControllerTest {
         }
 
         override fun cancel(player: UUID, request: UUID) {
-            pending = null
+            if (pending?.id == request) pending = null
         }
 
         override fun close() {}
