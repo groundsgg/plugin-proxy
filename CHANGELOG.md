@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.14.0](https://github.com/groundsgg/plugin-proxy/compare/v2.13.1...v2.14.0) (2026-12-05)
+
+
+### Features
+
+* **proxy:** support cross-proxy Discord account linking ([#132](https://github.com/groundsgg/plugin-proxy/issues/132)) ([b58fb0e](https://github.com/groundsgg/plugin-proxy/commit/b58fb0e27342146567b45da89c54388a1cdc989f))
+
 ## [2.13.1](https://github.com/groundsgg/plugin-proxy/compare/v2.13.0...v2.13.1) (2026-11-28)
 
 
