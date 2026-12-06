@@ -212,6 +212,7 @@ constructor(private val proxy: ProxyServer, private val logger: Logger) {
             systemRenderer = VelocitySystemMessages.renderer,
         )
     private var discord: DiscordProxyIntegration? = null
+    private lateinit var proxyServiceImpl: ProxyServiceImpl
     private lateinit var natsHandler: NatsHandler
     private val crossProxySubscriptions = mutableListOf<Subscription>()
 
@@ -289,7 +290,7 @@ constructor(private val proxy: ProxyServer, private val logger: Logger) {
         natsHandler.connect()
 
         val countsFromNats = env("PROXY_COUNTS_FROM_NATS").toBoolean()
-        val proxyServiceImpl =
+        proxyServiceImpl =
             ProxyServiceImpl(
                 natsHandler,
                 proxy,
@@ -771,7 +772,10 @@ constructor(private val proxy: ProxyServer, private val logger: Logger) {
         announcementTick?.cancel()
         announcementController?.close()
         announcementStore?.close()
-        ProxyServiceRegistry.unregister(ProxyService::class.java)
+        if (this::proxyServiceImpl.isInitialized) {
+            ProxyServiceRegistry.unregister(ProxyService::class.java, proxyServiceImpl)
+            proxyServiceImpl.close()
+        }
         ProxyServiceRegistry.unregister(PlayerDisplayQuery::class.java)
         countSubscription?.let { natsHandler.unsubscribe(it) }
         crossProxySubscriptions.forEach { natsHandler.unsubscribe(it) }
@@ -999,6 +1003,7 @@ constructor(private val proxy: ProxyServer, private val logger: Logger) {
             natsHandler.subscribe(
                 CrossProxyMessage.subjectFor(CrossProxyMessage.SYSTEM, proxyId)
             ) { raw ->
+                if (proxyServiceImpl.receiveResolvedSystemMessage(raw)) return@subscribe
                 forTarget(raw, CrossProxyMessage.SYSTEM) { player, payload ->
                     val message = GsonComponentSerializer.gson().deserialize(payload)
                     player.sendMessage(
