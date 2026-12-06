@@ -1,5 +1,29 @@
 # Changelog
 
+## [2.14.0](https://github.com/groundsgg/plugin-proxy/compare/v2.13.1...v2.14.0) (2026-12-06)
+
+
+### Features
+
+* **proxy:** project known player names from the edition roster ([a0a726f](https://github.com/groundsgg/plugin-proxy/commit/a0a726f89465e1e16c5b5a71ddfaf135c4c3f993))
+* **proxy:** project known player names without presence reads ([9c1043a](https://github.com/groundsgg/plugin-proxy/commit/9c1043abfc10c88f199b0eec325a6e004bc0cec5))
+* **proxy:** project known player names without presence reads ([9c1043a](https://github.com/groundsgg/plugin-proxy/commit/9c1043abfc10c88f199b0eec325a6e004bc0cec5))
+* **proxy:** submit system messages to resolved player sessions ([95f8ce9](https://github.com/groundsgg/plugin-proxy/commit/95f8ce976c93ed7740b63ea2d3aa5e21f7ee588f))
+* **proxy:** support cross-proxy Discord account linking ([#132](https://github.com/groundsgg/plugin-proxy/issues/132)) ([b58fb0e](https://github.com/groundsgg/plugin-proxy/commit/b58fb0e27342146567b45da89c54388a1cdc989f))
+
+
+### Bug Fixes
+
+* **proxy:** complete system submissions independently of virtual carriers ([c5bb835](https://github.com/groundsgg/plugin-proxy/commit/c5bb8354ac13b429e47fd7c05818c5c9beebb1ee))
+* **proxy:** expire resolved system submissions under backpressure ([a88e646](https://github.com/groundsgg/plugin-proxy/commit/a88e646b6fbd1077af86f3fbfd004119067f2719))
+* **proxy:** report skipped shutdown roster publication ([eba5ce4](https://github.com/groundsgg/plugin-proxy/commit/eba5ce4fcd6993c49b917bff3ba6ea84c5168f71))
+* **proxy:** reserve system completion workers before submission ([a4d6595](https://github.com/groundsgg/plugin-proxy/commit/a4d65957da8b2bd6768b6b19c2ff69650d8edf95))
+
+
+### Performance Improvements
+
+* **proxy:** coalesce edition roster broadcasts ([47d8113](https://github.com/groundsgg/plugin-proxy/commit/47d8113e0475885ab65115e4c0d7879da99b8b3a))
+
 ## [2.13.1](https://github.com/groundsgg/plugin-proxy/compare/v2.13.0...v2.13.1) (2026-11-28)
 
 
