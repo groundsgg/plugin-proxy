@@ -8,7 +8,9 @@ interface ResolvedSystemMessageService : ProxyService {
     /**
      * Submit optional feedback using an already observed route and lease. True means the local send
      * or remote publish was submitted. Remote holders can drop a stale lease. False includes
-     * refusal on overload or an unavailable route. Never retry through the UUID-only legacy path.
+     * overload, an unavailable route, shutdown or the three-second deadline. A publish or local
+     * send already in progress at timeout/shutdown can still take effect. Never retry through the
+     * UUID-only legacy path.
      */
     fun submitSystemMessage(
         target: ResolvedPlayerTarget,

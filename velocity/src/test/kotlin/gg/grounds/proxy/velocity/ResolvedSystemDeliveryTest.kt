@@ -6,8 +6,10 @@ import io.nats.client.Nats
 import java.lang.reflect.Proxy
 import java.time.Duration
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import net.kyori.adventure.text.Component
 import org.junit.jupiter.api.Assertions.*
@@ -84,8 +86,8 @@ class ResolvedSystemDeliveryTest {
 
     @Test
     fun stalledPublicationCannotMakeTheSenderQueueGrow() {
-        val publishing = java.util.concurrent.CountDownLatch(1)
-        val finish = java.util.concurrent.CountDownLatch(1)
+        val publishing = CountDownLatch(1)
+        val finish = CountDownLatch(1)
         ResolvedSystemDelivery(
                 "west",
                 { null },
@@ -113,6 +115,113 @@ class ResolvedSystemDeliveryTest {
                     finish.countDown()
                 }
             }
+    }
+
+    @Test
+    fun deadlinesAndCloseFinishAcceptedCallsWhileAnUninterruptiblePublishOwnsTheWorker() {
+        for (closeEarly in listOf(true, false)) {
+            val started = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val publishes = AtomicInteger()
+            ResolvedSystemDelivery(
+                    "west",
+                    { null },
+                    { null },
+                    { _, _ ->
+                        publishes.incrementAndGet()
+                        started.countDown()
+                        while (release.count > 0) try {
+                            release.await()
+                        } catch (_: InterruptedException) {}
+                        true
+                    },
+                )
+                .use { sender ->
+                    try {
+                        val first = sender.submit(target, message).toCompletableFuture()
+                        assertTrue(started.await(2, TimeUnit.SECONDS))
+                        val waiting =
+                            List(128) { sender.submit(target, message).toCompletableFuture() }
+                        if (closeEarly) sender.close()
+                        assertFalse(first.get(if (closeEarly) 1L else 4L, TimeUnit.SECONDS))
+                        waiting.forEach { assertFalse(it.get(1, TimeUnit.SECONDS)) }
+                        assertEquals(1, publishes.get())
+                        release.countDown()
+                        if (!closeEarly)
+                            assertTrue(
+                                sender
+                                    .submit(target, message)
+                                    .toCompletableFuture()
+                                    .get(2, TimeUnit.SECONDS)
+                            )
+                        assertEquals(if (closeEarly) 1 else 2, publishes.get())
+                    } finally {
+                        release.countDown()
+                    }
+                }
+        }
+    }
+
+    @Test
+    fun expirationWhileCheckingALeaseOrRenderingPreventsTheNextEffect() {
+        val concrete = player()
+        val onLease = CountDownLatch(1)
+        val onRender = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val renders = AtomicInteger()
+        val renderer = PlayerMessageRenderer { _, original ->
+            renders.incrementAndGet()
+            onRender.countDown()
+            release.await()
+            original
+        }
+        ProxyServiceRegistry.register(PlayerMessageRenderer::class.java, renderer)
+        try {
+            ResolvedSystemDelivery(
+                    "east",
+                    { concrete },
+                    {
+                        onLease.countDown()
+                        release.await()
+                        session
+                    },
+                    { _, _ -> false },
+                )
+                .use { checking ->
+                    ResolvedSystemDelivery("east", { concrete }, { session }, { _, _ -> false })
+                        .use { rendering ->
+                            try {
+                                val first = checking.submit(target, message).toCompletableFuture()
+                                val second = rendering.submit(target, message).toCompletableFuture()
+                                assertTrue(onLease.await(1, TimeUnit.SECONDS))
+                                assertTrue(onRender.await(1, TimeUnit.SECONDS))
+                                assertFalse(first.get(4, TimeUnit.SECONDS))
+                                assertFalse(second.get(1, TimeUnit.SECONDS))
+                                release.countDown()
+                                // The follow-up on each single worker observes the previous
+                                // operation's physical return.
+                                assertTrue(
+                                    checking
+                                        .submit(target, message)
+                                        .toCompletableFuture()
+                                        .get(1, TimeUnit.SECONDS)
+                                )
+                                assertTrue(
+                                    rendering
+                                        .submit(target, message)
+                                        .toCompletableFuture()
+                                        .get(1, TimeUnit.SECONDS)
+                                )
+                                assertEquals(3, renders.get())
+                                assertEquals(2, received.size)
+                            } finally {
+                                release.countDown()
+                            }
+                        }
+                }
+        } finally {
+            ProxyServiceRegistry.unregister(PlayerMessageRenderer::class.java, renderer)
+        }
     }
 
     @Test

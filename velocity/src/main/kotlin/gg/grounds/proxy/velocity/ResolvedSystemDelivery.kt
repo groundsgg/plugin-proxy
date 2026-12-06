@@ -3,11 +3,15 @@ package gg.grounds.proxy.velocity
 import com.velocitypowered.api.proxy.Player
 import gg.grounds.proxy.api.PlayerMessageRenderers
 import gg.grounds.proxy.api.ResolvedPlayerTarget
+import java.time.Duration
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionStage
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.Semaphore
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import net.kyori.adventure.text.Component
@@ -19,55 +23,103 @@ internal class ResolvedSystemDelivery(
     private val currentSession: (Player) -> UUID?,
     private val publish: (String, String) -> Boolean,
 ) : AutoCloseable {
+    private val admission = Any()
+    private val submissions = mutableSetOf<Submission>()
+    // One result handoff per accepted submission, including any synchronous consumer callbacks.
+    private val completions = Semaphore(1 + MAX_WAITING)
+    private val deadlines =
+        ScheduledThreadPoolExecutor(
+                1,
+                Thread.ofPlatform().daemon().name("grounds-system-deadline").factory(),
+            )
+            .apply { removeOnCancelPolicy = true }
     private val worker =
         ThreadPoolExecutor(
             1,
             1,
             0,
             TimeUnit.SECONDS,
-            ArrayBlockingQueue(128),
+            ArrayBlockingQueue(MAX_WAITING),
             Thread.ofPlatform().daemon().name("grounds-resolved-system").factory(),
         )
 
     fun submit(target: ResolvedPlayerTarget, message: Component): CompletionStage<Boolean> {
-        val delivery = Submission(target, message)
-        try {
-            worker.execute(delivery)
-        } catch (_: RejectedExecutionException) {
-            delivery.answer.complete(false)
+        val delivery = Submission(target, message, System.nanoTime() + BUDGET.toNanos())
+        synchronized(admission) {
+            if (worker.isShutdown || !completions.tryAcquire())
+                return CompletableFuture.completedFuture(false)
+            try {
+                worker.execute(delivery)
+            } catch (_: RejectedExecutionException) {
+                completions.release()
+                return CompletableFuture.completedFuture(false)
+            }
+            submissions.add(delivery)
+            delivery.timer =
+                deadlines.schedule(
+                    { delivery.finish(false) },
+                    delivery.remaining(),
+                    TimeUnit.NANOSECONDS,
+                )
         }
         return delivery.answer
     }
 
-    private inner class Submission(val target: ResolvedPlayerTarget, val message: Component) :
-        Runnable {
+    private inner class Submission(
+        val target: ResolvedPlayerTarget,
+        val message: Component,
+        val deadline: Long,
+    ) : Runnable {
         val answer = CompletableFuture<Boolean>()
+        var timer: ScheduledFuture<*>? = null
+
+        fun remaining() = deadline - System.nanoTime()
+
+        fun live() = !worker.isShutdown && remaining() > 0 && !answer.isCancelled
+
+        fun finish(result: Boolean) {
+            val submitted =
+                synchronized(admission) {
+                    if (!submissions.remove(this)) return
+                    worker.remove(this)
+                    timer?.cancel(false)
+                    result && live()
+                }
+            Thread.ofVirtual().name("grounds-system-result").start {
+                try {
+                    answer.complete(submitted)
+                } finally {
+                    completions.release()
+                }
+            }
+        }
 
         override fun run() {
             try {
                 val submitted =
                     when {
-                        worker.isShutdown || !PROXY_TOKEN.matches(target.proxyId) -> false
+                        !live() || !PROXY_TOKEN.matches(target.proxyId) -> false
                         target.proxyId == proxyId ->
-                            deliver(target.playerId, target.sessionId) { message }
+                            deliver(target.playerId, target.sessionId, ::live) { message }
                         else -> {
                             val json = GsonComponentSerializer.gson().serialize(message)
                             val packet = "$PREFIX${target.playerId}/${target.sessionId}\n$json"
-                            publish(
-                                CrossProxyMessage.subjectFor(
-                                    CrossProxyMessage.SYSTEM,
-                                    target.proxyId,
-                                ),
-                                packet,
-                            )
+                            live() &&
+                                publish(
+                                    CrossProxyMessage.subjectFor(
+                                        CrossProxyMessage.SYSTEM,
+                                        target.proxyId,
+                                    ),
+                                    packet,
+                                )
                         }
                     }
-                answer.complete(submitted)
+                finish(submitted)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
-                answer.complete(false)
+                finish(false)
             } catch (_: RuntimeException) {
-                answer.complete(false)
+                finish(false)
             }
         }
     }
@@ -90,20 +142,35 @@ internal class ResolvedSystemDelivery(
             .getOrNull()
             ?.takeIf { it.toString().equals(value, ignoreCase = true) }
 
-    private inline fun deliver(id: UUID, lease: UUID, message: () -> Component): Boolean {
+    private inline fun deliver(
+        id: UUID,
+        lease: UUID,
+        live: () -> Boolean = { !worker.isShutdown },
+        message: () -> Component,
+    ): Boolean {
         val concrete = player(id) ?: return false
-        if (currentSession(concrete) != lease) return false
-        val rendered = PlayerMessageRenderers.renderOrOriginal(id, message())
-        if (currentSession(concrete) != lease) return false
+        if (currentSession(concrete) != lease || !live()) return false
+        val original = message()
+        if (!live()) return false
+        val rendered = PlayerMessageRenderers.renderOrOriginal(id, original)
+        if (currentSession(concrete) != lease || !live()) return false
         concrete.sendMessage(rendered)
         return true
     }
 
     override fun close() {
-        worker.shutdownNow().forEach { (it as Submission).answer.complete(false) }
+        val accepted =
+            synchronized(admission) {
+                worker.shutdownNow()
+                deadlines.shutdown()
+                submissions.toList()
+            }
+        accepted.forEach { it.finish(false) }
     }
 
     companion object {
+        private const val MAX_WAITING = 128
+        private val BUDGET = Duration.ofSeconds(3)
         private const val PREFIX = "session/"
         private val PROXY_TOKEN = Regex("""[^\s.*>]+(?:\.[^\s.*>]+)*""")
     }
