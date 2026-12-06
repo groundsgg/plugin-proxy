@@ -8,6 +8,7 @@ import gg.grounds.proxy.velocity.GroundsProxyPlugin
 import gg.grounds.proxy.velocity.handler.NatsHandler
 import io.nats.client.Connection
 import java.lang.reflect.Proxy
+import java.util.Optional
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
@@ -26,6 +27,46 @@ import org.slf4j.helpers.MessageFormatter
 class BedrockRosterTest {
     private val linked = UUID.fromString("12345678-1234-4234-8234-123456789abc")
     private val java = UUID.fromString("87654321-1234-4234-8234-123456789abc")
+
+    @Test
+    fun `known names use the local and remote edition roster without any presence read`() {
+        val west = Peer("west")
+        val east = Peer("east")
+        west.clock.advanceTo(0)
+        west.payloads.clear()
+        west.roster.joined(west.connect(linked, true))
+        west.clock.advanceTo(250)
+        east.roster.receive(west.payloads.single())
+        east.roster.joined(east.connect(java, false))
+        val unknown = UUID.randomUUID()
+        var reads = 0
+        val directory =
+            fake<gg.grounds.proxy.api.PlayerSessionQuery> {
+                reads++
+                gg.grounds.proxy.api.PlayerSessionInfo(linked, ".Alias", "west", null, 0)
+            }
+        val display =
+            PlayerDisplayQueryImpl(fake<ProxyServer> { Optional.empty<Player>() }, east.roster)
+        gg.grounds.proxy.api.ProxyServiceRegistry.register(
+            gg.grounds.proxy.api.PlayerSessionQuery::class.java,
+            directory,
+        )
+        try {
+            for ((id, edition) in listOf(linked to true, java to false, unknown to null)) {
+                repeat(100) {
+                    val visual = display.displayOfKnownName(id, ".Alias")
+                    assertEquals(edition, visual.isBedrock)
+                    assertEquals(if (edition == true) "Alias" else ".Alias", visual.displayName)
+                }
+            }
+            assertEquals(0, reads)
+        } finally {
+            gg.grounds.proxy.api.ProxyServiceRegistry.unregister(
+                gg.grounds.proxy.api.PlayerSessionQuery::class.java,
+                directory,
+            )
+        }
+    }
 
     @Test
     fun `join burst classifies players immediately without full scans or publications`() {
