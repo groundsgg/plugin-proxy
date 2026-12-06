@@ -436,7 +436,10 @@ constructor(private val proxy: ProxyServer, private val logger: Logger) {
                 connectedPlayers = { proxy.allPlayers },
                 currentPlayer = { id -> proxy.getPlayer(id).orElse(null)?.takeIf { it.isActive } },
                 detect = bedrockPlayers::isBedrock,
-                publish = { payload -> platformSubject?.let { natsHandler.publish(it, payload) } },
+                publish =
+                    platformSubject?.let { subject ->
+                        { payload -> natsHandler.tryPublish(subject, payload) }
+                    },
                 logger = logger,
             )
         bedrockRoster = roster

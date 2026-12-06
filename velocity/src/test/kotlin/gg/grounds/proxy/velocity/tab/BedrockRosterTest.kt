@@ -5,6 +5,8 @@ import com.velocitypowered.api.event.connection.PostLoginEvent
 import com.velocitypowered.api.proxy.Player
 import com.velocitypowered.api.proxy.ProxyServer
 import gg.grounds.proxy.velocity.GroundsProxyPlugin
+import gg.grounds.proxy.velocity.handler.NatsHandler
+import io.nats.client.Connection
 import java.lang.reflect.Proxy
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
@@ -17,7 +19,9 @@ import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
+import org.slf4j.Logger
 import org.slf4j.LoggerFactory
+import org.slf4j.helpers.MessageFormatter
 
 class BedrockRosterTest {
     private val linked = UUID.fromString("12345678-1234-4234-8234-123456789abc")
@@ -293,6 +297,64 @@ class BedrockRosterTest {
         source.roster.joined(source.connect(linked, true))
         source.clock.advanceTo(30_000)
         assertEquals(2, source.payloads.size)
+    }
+
+    @Test
+    fun `close reports a skipped NATS publication and still closes the client`() {
+        val warnings = mutableListOf<String>()
+        val logger =
+            Proxy.newProxyInstance(Logger::class.java.classLoader, arrayOf(Logger::class.java)) {
+                _,
+                method,
+                args ->
+                if (method.name == "warn") {
+                    val format = args.first() as String
+                    warnings.add(
+                        MessageFormatter.arrayFormat(format, args.drop(1).toTypedArray()).message
+                    )
+                }
+                null
+            } as Logger
+        val handler = NatsHandler("nats://localhost:4222", logger)
+        var clientClosed = false
+        val connection =
+            fake<Connection> { method ->
+                when (method) {
+                    "getStatus" -> Connection.Status.DISCONNECTED
+                    "close" -> {
+                        clientClosed = true
+                        null
+                    }
+                    else -> error("Unexpected NATS client call $method")
+                }
+            }
+        handler.javaClass
+            .getDeclaredField("connection")
+            .apply { isAccessible = true }
+            .set(handler, connection)
+        val subject = requireNotNull(BedrockRoster.subject("stage"))
+        val clock = ManualWorker()
+        val roster =
+            BedrockRoster(
+                "velocity-a",
+                connectedPlayers = { emptyList() },
+                currentPlayer = { null },
+                detect = { false },
+                publish = { handler.tryPublish(subject, it) },
+                logger = logger,
+                nowMillis = { clock.now },
+                worker = clock,
+            )
+
+        val closed = roster.close().thenRun(handler::close)
+        clock.runQueuedTasks()
+        assertFalse(closed.isCompletedExceptionally)
+        assertTrue(clientClosed)
+        assertEquals(1, warnings.size, "the skipped shutdown publication must be observable")
+        val warning = warnings.single()
+        assertTrue(warning.contains("proxyId=velocity-a"), warning)
+        assertTrue(warning.contains("operation=shutdown"), warning)
+        assertTrue(warning.contains("reason=nats_disconnected"), warning)
     }
 
     @Test

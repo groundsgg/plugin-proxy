@@ -19,7 +19,7 @@ internal class BedrockRoster(
     private val connectedPlayers: () -> Collection<Player>,
     private val currentPlayer: (UUID) -> Player?,
     private val detect: (UUID) -> Boolean,
-    private val publish: (String) -> Unit,
+    private val publish: ((String) -> Boolean)?,
     private val logger: Logger,
     private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000 },
     private val coalesceMillis: Long = 250,
@@ -117,13 +117,9 @@ internal class BedrockRoster(
                 try {
                     local.clear()
                     remote.clear()
-                    send(emptyMap())
+                    if (send(emptyMap()) == false) warnShutdownPublication("nats_disconnected")
                 } catch (failure: RuntimeException) {
-                    logger.warn(
-                        "Failed to publish empty edition roster (proxyId={}, reason={})",
-                        proxyId,
-                        failure.javaClass.simpleName,
-                    )
+                    warnShutdownPublication(failure.javaClass.simpleName)
                 } finally {
                     closed.complete(null)
                 }
@@ -131,6 +127,14 @@ internal class BedrockRoster(
             worker.shutdown()
         }
         return closed
+    }
+
+    private fun warnShutdownPublication(reason: String) {
+        logger.warn(
+            "Failed to publish empty edition roster (proxyId={}, operation=shutdown, reason={})",
+            proxyId,
+            reason,
+        )
     }
 
     fun isBedrock(id: UUID): Boolean {
@@ -201,18 +205,22 @@ internal class BedrockRoster(
         remote[parsed.first] = parsed.second
     }
 
-    private fun send(players: Map<UUID, LocalConnection>) {
-        if (!proxyId.matches(PROXY_ID) || players.size > MAX_PLAYERS) return
+    /**
+     * Returns null when no snapshot is eligible for publication, or the publisher's attempt status.
+     */
+    private fun send(players: Map<UUID, LocalConnection>): Boolean? {
+        val publisher = publish ?: return null
+        if (!proxyId.matches(PROXY_ID) || players.size > MAX_PLAYERS) return null
         val entries = JsonObject()
         for ((id, member) in players) {
-            if (entries.size() >= MAX_PLAYERS) return
+            if (entries.size() >= MAX_PLAYERS) return null
             entries.addProperty(id.toString(), member.bedrock)
         }
         val root = JsonObject()
         root.addProperty("schemaVersion", 1)
         root.addProperty("proxy", proxyId)
         root.add("players", entries)
-        publish(root.toString())
+        return publisher(root.toString())
     }
 
     private fun expire() {
