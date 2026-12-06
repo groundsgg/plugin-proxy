@@ -8,25 +8,42 @@ import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionStage
-import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
-import java.util.concurrent.Semaphore
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import net.kyori.adventure.text.Component
 import net.kyori.adventure.text.serializer.gson.GsonComponentSerializer
 
-internal class ResolvedSystemDelivery(
+internal class ResolvedSystemDelivery
+@JvmOverloads
+constructor(
     private val proxyId: String,
     private val player: (UUID) -> Player?,
     private val currentSession: (Player) -> UUID?,
     private val publish: (String, String) -> Boolean,
+    completionThreads: ThreadFactory =
+        Thread.ofPlatform()
+            .daemon()
+            .inheritInheritableThreadLocals(false)
+            .name("grounds-system-result")
+            .factory(),
 ) : AutoCloseable {
     private val admission = Any()
     private val submissions = mutableSetOf<Submission>()
-    // One result handoff per accepted submission, including any synchronous consumer callbacks.
-    private val completions = Semaphore(1 + MAX_WAITING)
+    // With no queue, every accepted result waiter owns an idle or successfully started native
+    // thread. Synchronous consumer continuations retain that worker until they return.
+    private val completions =
+        ThreadPoolExecutor(
+            0,
+            1 + MAX_WAITING,
+            30,
+            TimeUnit.SECONDS,
+            SynchronousQueue(),
+            completionThreads,
+        )
     private val deadlines =
         ScheduledThreadPoolExecutor(
                 1,
@@ -46,24 +63,39 @@ internal class ResolvedSystemDelivery(
     fun submit(target: ResolvedPlayerTarget, message: Component): CompletionStage<Boolean> {
         val delivery = Submission(target, message, System.nanoTime() + BUDGET.toNanos())
         synchronized(admission) {
-            if (worker.isShutdown || !completions.tryAcquire())
+            if (worker.isShutdown || !tryStart { completions.execute(delivery::publishResult) })
                 return CompletableFuture.completedFuture(false)
-            try {
+            submissions.add(delivery)
+            val dispatched = tryStart {
+                // Starting the timer before enqueuing avoids an orphaned timeout on native start
+                // failure.
+                deadlines.prestartCoreThread()
+                delivery.timer =
+                    deadlines.schedule(
+                        { delivery.finish(false) },
+                        delivery.remaining(),
+                        TimeUnit.NANOSECONDS,
+                    )
                 worker.execute(delivery)
-            } catch (_: RejectedExecutionException) {
-                completions.release()
+            }
+            if (!dispatched) {
+                delivery.finish(false)
                 return CompletableFuture.completedFuture(false)
             }
-            submissions.add(delivery)
-            delivery.timer =
-                deadlines.schedule(
-                    { delivery.finish(false) },
-                    delivery.remaining(),
-                    TimeUnit.NANOSECONDS,
-                )
         }
         return delivery.answer
     }
+
+    // Thread.start can fail at the native process limit while the JVM remains healthy.
+    private inline fun tryStart(action: () -> Unit): Boolean =
+        try {
+            action()
+            true
+        } catch (_: OutOfMemoryError) {
+            false
+        } catch (_: RuntimeException) {
+            false
+        }
 
     private inner class Submission(
         val target: ResolvedPlayerTarget,
@@ -71,11 +103,18 @@ internal class ResolvedSystemDelivery(
         val deadline: Long,
     ) : Runnable {
         val answer = CompletableFuture<Boolean>()
+        private val decision = CompletableFuture<Boolean>()
+
+        fun publishResult() {
+            answer.complete(decision.join())
+        }
+
         var timer: ScheduledFuture<*>? = null
 
         fun remaining() = deadline - System.nanoTime()
 
-        fun live() = !worker.isShutdown && remaining() > 0 && !answer.isCancelled
+        fun live() =
+            !worker.isShutdown && remaining() > 0 && !answer.isCancelled && !decision.isDone
 
         fun finish(result: Boolean) {
             val submitted =
@@ -85,26 +124,15 @@ internal class ResolvedSystemDelivery(
                     timer?.cancel(false)
                     result && live()
                 }
-            // Native consumer calls can pin every virtual carrier. Each reserved completion
-            // gets its own daemon thread until its synchronous continuations return.
-            Thread.ofPlatform()
-                .daemon()
-                .inheritInheritableThreadLocals(false)
-                .name("grounds-system-result")
-                .start {
-                    try {
-                        answer.complete(submitted)
-                    } finally {
-                        completions.release()
-                    }
-                }
+            decision.complete(submitted)
         }
 
         override fun run() {
             try {
                 val submitted =
                     when {
-                        !live() || !PROXY_TOKEN.matches(target.proxyId) -> false
+                        !synchronized(admission) { live() } ||
+                            !PROXY_TOKEN.matches(target.proxyId) -> false
                         target.proxyId == proxyId ->
                             deliver(target.playerId, target.sessionId, ::live) { message }
                         else -> {
@@ -168,6 +196,7 @@ internal class ResolvedSystemDelivery(
         val accepted =
             synchronized(admission) {
                 worker.shutdownNow()
+                completions.shutdown()
                 deadlines.shutdown()
                 submissions.toList()
             }

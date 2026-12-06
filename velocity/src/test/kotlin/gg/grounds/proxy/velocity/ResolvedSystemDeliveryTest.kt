@@ -11,7 +11,9 @@ import java.time.Duration
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadFactory
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import net.kyori.adventure.text.Component
@@ -40,6 +42,73 @@ class ResolvedSystemDeliveryTest {
                 else -> throw UnsupportedOperationException(method.name)
             }
         } as Player
+
+    @Test
+    fun failedCompletionStartRejectsWithoutLosingPermitsOrOtherAcceptedSends() {
+        val failStart = AtomicBoolean(true)
+        val firstFailure = CountDownLatch(1)
+        val starts = AtomicInteger()
+        val completionThreads = ThreadFactory { task ->
+            if (failStart.get()) {
+                starts.incrementAndGet()
+                firstFailure.countDown()
+                throw OutOfMemoryError("injected native thread provisioning failure")
+            }
+            Thread.ofPlatform().daemon().unstarted(task)
+        }
+        val publishes = AtomicInteger()
+        val release = CountDownLatch(1)
+        val active = CountDownLatch(1)
+        val block = AtomicBoolean()
+        ResolvedSystemDelivery(
+                "west",
+                { null },
+                { null },
+                { _, _ ->
+                    publishes.incrementAndGet()
+                    if (block.get()) {
+                        active.countDown()
+                        while (release.count > 0) try {
+                            release.await()
+                        } catch (_: InterruptedException) {}
+                    }
+                    true
+                },
+                completionThreads = completionThreads,
+            )
+            .use { sender ->
+                fun send() = sender.submit(target, message).toCompletableFuture()
+                try {
+                    val first = send()
+                    assertTrue(firstFailure.await(2, TimeUnit.SECONDS))
+                    assertEquals(false, first.getNow(null))
+                    repeat(128) { assertEquals(false, send().getNow(null)) }
+                    assertEquals(129, starts.get())
+                    assertEquals(0, publishes.get())
+                    failStart.set(false)
+                    assertTrue(send().get(2, TimeUnit.SECONDS))
+                    block.set(true)
+                    val held = send()
+                    assertTrue(active.await(2, TimeUnit.SECONDS))
+                    val queued = send()
+                    failStart.set(true)
+                    val attempts = starts.get()
+                    val extra = List(2) { send() }
+                    assertTrue(
+                        starts.get() > attempts,
+                        "a new reservation failed while the publisher was occupied",
+                    )
+                    assertTrue(extra.any { it.getNow(null) == false })
+                    sender.close()
+                    (listOf(held, queued) + extra).forEach {
+                        assertFalse(it.get(1, TimeUnit.SECONDS))
+                    }
+                    assertEquals(2, publishes.get())
+                } finally {
+                    release.countDown()
+                }
+            }
+    }
 
     @Test
     @EnabledIfEnvironmentVariable(named = "GROUNDS_TEST_PINNED_CALLBACKS", matches = "true")
