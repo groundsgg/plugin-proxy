@@ -85,13 +85,19 @@ internal class ResolvedSystemDelivery(
                     timer?.cancel(false)
                     result && live()
                 }
-            Thread.ofVirtual().name("grounds-system-result").start {
-                try {
-                    answer.complete(submitted)
-                } finally {
-                    completions.release()
+            // Native consumer calls can pin every virtual carrier. Each reserved completion
+            // gets its own daemon thread until its synchronous continuations return.
+            Thread.ofPlatform()
+                .daemon()
+                .inheritInheritableThreadLocals(false)
+                .name("grounds-system-result")
+                .start {
+                    try {
+                        answer.complete(submitted)
+                    } finally {
+                        completions.release()
+                    }
                 }
-            }
         }
 
         override fun run() {

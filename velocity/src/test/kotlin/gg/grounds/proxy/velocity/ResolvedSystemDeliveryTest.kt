@@ -3,6 +3,9 @@ package gg.grounds.proxy.velocity
 import com.velocitypowered.api.proxy.Player
 import gg.grounds.proxy.api.*
 import io.nats.client.Nats
+import java.lang.foreign.FunctionDescriptor
+import java.lang.foreign.Linker
+import java.lang.foreign.ValueLayout
 import java.lang.reflect.Proxy
 import java.time.Duration
 import java.util.UUID
@@ -37,6 +40,62 @@ class ResolvedSystemDeliveryTest {
                 else -> throw UnsupportedOperationException(method.name)
             }
         } as Player
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "GROUNDS_TEST_PINNED_CALLBACKS", matches = "true")
+    fun acceptedResultsCompleteWhileBothJvmCarriersAreInNativeCalls() {
+        assertEquals(2, Runtime.getRuntime().availableProcessors())
+        val linker = Linker.nativeLinker()
+        val sleep =
+            linker.downcallHandle(
+                linker.defaultLookup().find("sleep").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT),
+            )
+        val pinned = CountDownLatch(2)
+        val blockers =
+            List(2) {
+                Thread.startVirtualThread {
+                    pinned.countDown()
+                    check((sleep.invokeExact(5) as Int) == 0)
+                }
+            }
+        try {
+            assertTrue(pinned.await(2, TimeUnit.SECONDS))
+            val release = CountDownLatch(1)
+            val published = AtomicInteger()
+            ResolvedSystemDelivery(
+                    "west",
+                    { null },
+                    { null },
+                    { _, _ ->
+                        published.incrementAndGet()
+                        while (release.count > 0) try {
+                            release.await()
+                        } catch (_: InterruptedException) {}
+                        true
+                    },
+                )
+                .use { sender ->
+                    try {
+                        assertFalse(
+                            sender
+                                .submit(target, message)
+                                .toCompletableFuture()
+                                .get(4, TimeUnit.SECONDS)
+                        )
+                        val accepted = sender.submit(target, message).toCompletableFuture()
+                        sender.close()
+                        assertFalse(accepted.get(1, TimeUnit.SECONDS))
+                        assertEquals(1, published.get())
+                    } finally {
+                        release.countDown()
+                    }
+                }
+            assertTrue(blockers.all { it.isAlive })
+        } finally {
+            blockers.forEach { it.join() }
+        }
+    }
 
     @Test
     fun onlyTheAddressedConcreteLeaseCanReceiveAnExactEnvelope() {
