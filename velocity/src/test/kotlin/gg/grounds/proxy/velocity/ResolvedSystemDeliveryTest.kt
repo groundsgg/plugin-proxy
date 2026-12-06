@@ -1,0 +1,185 @@
+package gg.grounds.proxy.velocity
+
+import com.velocitypowered.api.proxy.Player
+import gg.grounds.proxy.api.*
+import io.nats.client.Nats
+import java.lang.reflect.Proxy
+import java.time.Duration
+import java.util.UUID
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import net.kyori.adventure.text.Component
+import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
+
+class ResolvedSystemDeliveryTest {
+    private val id = UUID.randomUUID()
+    private val session = UUID.randomUUID()
+    private val target = ResolvedPlayerTarget(id, "Robin", "east", session)
+    private val message = Component.text("test")
+    private val received = LinkedBlockingQueue<Component>()
+
+    private fun player(): Player =
+        Proxy.newProxyInstance(Player::class.java.classLoader, arrayOf(Player::class.java)) {
+            _,
+            method,
+            args ->
+            when (method.name) {
+                "getUniqueId" -> id
+                "sendMessage" -> {
+                    received.add(args!![0] as Component)
+                    null
+                }
+                else -> throw UnsupportedOperationException(method.name)
+            }
+        } as Player
+
+    @Test
+    fun onlyTheAddressedConcreteLeaseCanReceiveAnExactEnvelope() {
+        val concrete = AtomicReference(player())
+        val admitted = AtomicReference<UUID?>(session)
+        val packet = AtomicReference("")
+        ResolvedSystemDelivery(
+                "east",
+                { concrete.get() },
+                { if (it === concrete.get()) admitted.get() else null },
+                { _, _ -> error("local") },
+            )
+            .use { east ->
+                ResolvedSystemDelivery(
+                        "west",
+                        { error("remote route does not use a local player") },
+                        { error("remote") },
+                        { subject, raw ->
+                            assertEquals("proxy.system.east", subject)
+                            packet.set(raw)
+                            true
+                        },
+                    )
+                    .use { west ->
+                        assertTrue(west.submit(target, message).toCompletableFuture().get())
+                        assertNull(
+                            CrossProxyMessage.decode(packet.get()),
+                            "the legacy receiver must reject this header",
+                        )
+                        assertTrue(east.receive(packet.get()))
+                        assertEquals(message, received.poll())
+                        assertTrue(east.submit(target, message).toCompletableFuture().get())
+                        assertEquals(message, received.poll())
+                        concrete.set(player())
+                        admitted.set(UUID.randomUUID())
+                        assertTrue(east.receive(packet.get()))
+                        assertFalse(east.submit(target, message).toCompletableFuture().get())
+                        admitted.set(null)
+                        assertTrue(east.receive(packet.get()))
+                        assertNull(received.poll())
+                        val legacy = CrossProxyMessage.encode(id, "payload")
+                        assertFalse(east.receive(legacy))
+                        assertEquals(id to "payload", CrossProxyMessage.decode(legacy))
+                    }
+            }
+    }
+
+    @Test
+    fun stalledPublicationCannotMakeTheSenderQueueGrow() {
+        val publishing = java.util.concurrent.CountDownLatch(1)
+        val finish = java.util.concurrent.CountDownLatch(1)
+        ResolvedSystemDelivery(
+                "west",
+                { null },
+                { null },
+                { _, _ ->
+                    publishing.countDown()
+                    finish.await()
+                    true
+                },
+            )
+            .use { sender ->
+                try {
+                    val active = sender.submit(target, message)
+                    assertTrue(publishing.await(2, TimeUnit.SECONDS))
+                    val queued = List(128) { sender.submit(target, message) }
+                    assertEquals(
+                        false,
+                        sender.submit(target, message).toCompletableFuture().getNow(null),
+                    )
+                    sender.close()
+                    (listOf(active) + queued).forEach {
+                        assertFalse(it.toCompletableFuture().get(2, TimeUnit.SECONDS))
+                    }
+                } finally {
+                    finish.countDown()
+                }
+            }
+    }
+
+    @Test
+    fun recheckAfterRenderingClosesTheReconnectWindow() {
+        val current = AtomicReference(player())
+        val renderer = PlayerMessageRenderer { _, component ->
+            current.set(player())
+            component
+        }
+        ProxyServiceRegistry.register(PlayerMessageRenderer::class.java, renderer)
+        try {
+            ResolvedSystemDelivery(
+                    "east",
+                    { current.get() },
+                    { if (it === current.get()) session else null },
+                    { _, _ -> false },
+                )
+                .use {
+                    assertFalse(it.submit(target, message).toCompletableFuture().get())
+                    assertNull(received.poll())
+                }
+        } finally {
+            ProxyServiceRegistry.unregister(PlayerMessageRenderer::class.java, renderer)
+        }
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "GROUNDS_TEST_NATS_URL", matches = ".+")
+    fun twoProxyHoldersUseOneSubjectAndDropARetainedOldPacketOnReconnect() {
+        val endpoint = System.getenv("GROUNDS_TEST_NATS_URL")
+        Nats.connect(endpoint).use { sending ->
+            Nats.connect(endpoint).use { holding ->
+                val current = AtomicReference(player())
+                val currentLease = AtomicReference(session)
+                val packets = LinkedBlockingQueue<String>()
+                val dispatcher =
+                    holding.createDispatcher { msg -> packets.add(msg.data.decodeToString()) }
+                dispatcher.subscribe("proxy.system.east")
+                holding.flush(Duration.ofSeconds(2))
+                ResolvedSystemDelivery(
+                        "east",
+                        { current.get() },
+                        { if (it === current.get()) currentLease.get() else null },
+                        { _, _ -> false },
+                    )
+                    .use { east ->
+                        ResolvedSystemDelivery(
+                                "west",
+                                { null },
+                                { null },
+                                { subject, raw ->
+                                    sending.publish(subject, raw.toByteArray())
+                                    true
+                                },
+                            )
+                            .use { west ->
+                                assertTrue(west.submit(target, message).toCompletableFuture().get())
+                                val raw = checkNotNull(packets.poll(3, TimeUnit.SECONDS))
+                                assertTrue(east.receive(raw))
+                                assertEquals(message, received.poll())
+                                current.set(player())
+                                currentLease.set(UUID.randomUUID())
+                                assertTrue(east.receive(raw))
+                                assertNull(received.poll())
+                            }
+                    }
+            }
+        }
+    }
+}
