@@ -7,6 +7,11 @@ interface PlayerDisplayQuery {
     fun displayOf(playerId: UUID): PlayerDisplaySnapshot?
 }
 
+/** Display a canonical name already obtained by the caller using locally known edition data. */
+interface KnownPlayerDisplayQuery : PlayerDisplayQuery {
+    fun displayOfKnownName(playerId: UUID, technicalName: String): PlayerDisplaySnapshot
+}
+
 data class PlayerDisplaySnapshot(
     val technicalName: String,
     val displayName: String,

@@ -49,9 +49,14 @@ class NatsHandler(private val natsUrl: String, private val logger: Logger) : Aut
         get() = this::connection.isInitialized && connection.status == Connection.Status.CONNECTED
 
     fun publish(subject: String, data: String) {
-        if (isConnected) {
-            connection.publish(subject, data.toByteArray(StandardCharsets.UTF_8))
-        }
+        tryPublish(subject, data)
+    }
+
+    /** Returns whether the publish call was made to the NATS client. */
+    internal fun tryPublish(subject: String, data: String): Boolean {
+        if (!isConnected) return false
+        connection.publish(subject, data.toByteArray(StandardCharsets.UTF_8))
+        return true
     }
 
     fun subscribe(subject: String, handler: (String) -> Unit): Subscription {

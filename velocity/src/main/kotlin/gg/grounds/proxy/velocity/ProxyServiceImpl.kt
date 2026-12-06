@@ -9,6 +9,9 @@ import gg.grounds.proxy.api.PlayerSessionQuery
 import gg.grounds.proxy.api.PlayerSessionTransfer
 import gg.grounds.proxy.api.ProxyService
 import gg.grounds.proxy.api.ProxyServiceRegistry
+import gg.grounds.proxy.api.ResolvedPlayerSessionQuery
+import gg.grounds.proxy.api.ResolvedPlayerTarget
+import gg.grounds.proxy.api.ResolvedSystemMessageService
 import gg.grounds.proxy.velocity.handler.NatsHandler
 import java.util.UUID
 import net.kyori.adventure.text.Component
@@ -35,7 +38,23 @@ class ProxyServiceImpl(
     private val broadcastCounts: () -> NetworkPlayerCounts? = { null },
     /** `PROXY_COUNTS_FROM_NATS`: answer [getNetworkPlayerCounts] from [broadcastCounts]. */
     private val countsFromNats: Boolean = false,
-) : ProxyService {
+) : ResolvedSystemMessageService, AutoCloseable {
+    private val resolvedDelivery =
+        ResolvedSystemDelivery(
+            System.getenv("PROXY_ID")?.trim().orEmpty(),
+            { id -> proxy.getPlayer(id).orElse(null) },
+            { recipient ->
+                (sessionQuery() as? ResolvedPlayerSessionQuery)?.currentSessionId(recipient)
+            },
+            natsHandler::tryPublish,
+        )
+
+    override fun submitSystemMessage(target: ResolvedPlayerTarget, message: Component) =
+        resolvedDelivery.submit(target, message)
+
+    internal fun receiveResolvedSystemMessage(raw: String) = resolvedDelivery.receive(raw)
+
+    override fun close() = resolvedDelivery.close()
 
     private fun sessionQuery(): PlayerSessionQuery? =
         ProxyServiceRegistry.get(PlayerSessionQuery::class.java)
