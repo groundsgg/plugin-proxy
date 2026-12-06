@@ -2,6 +2,7 @@ package gg.grounds.proxy.velocity
 
 import com.google.gson.JsonParser
 import com.google.inject.Inject
+import com.velocitypowered.api.event.EventTask
 import com.velocitypowered.api.event.PostOrder
 import com.velocitypowered.api.event.ResultedEvent
 import com.velocitypowered.api.event.Subscribe
@@ -77,6 +78,7 @@ import java.time.Duration
 import java.time.Instant
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import net.kyori.adventure.text.Component
@@ -261,7 +263,7 @@ constructor(private val proxy: ProxyServer, private val logger: Logger) {
             ServerLink.serverLink(Component.text("Discord"), discord),
         )
     }
-    private var bedrockRoster: BedrockRoster? = null
+    @Volatile private var bedrockRoster: BedrockRoster? = null
     private val tabParties = TabParties()
     private val voicePresences = VoicePresences()
     private var partySubject: String? = null
@@ -431,9 +433,14 @@ constructor(private val proxy: ProxyServer, private val logger: Logger) {
         val roster =
             BedrockRoster(
                 System.getenv("PROXY_ID").orEmpty(),
-                { proxy.allPlayers.map { it.uniqueId } },
-                bedrockPlayers::isBedrock,
-                { payload -> platformSubject?.let { natsHandler.publish(it, payload) } },
+                connectedPlayers = { proxy.allPlayers },
+                currentPlayer = { id -> proxy.getPlayer(id).orElse(null)?.takeIf { it.isActive } },
+                detect = bedrockPlayers::isBedrock,
+                publish =
+                    platformSubject?.let { subject ->
+                        { payload -> natsHandler.tryPublish(subject, payload) }
+                    },
+                logger = logger,
             )
         bedrockRoster = roster
         ProxyServiceRegistry.register(
@@ -447,7 +454,6 @@ constructor(private val proxy: ProxyServer, private val logger: Logger) {
                 "GROUNDS_ENVIRONMENT is unset or invalid; Bedrock indicators are local-only"
             )
         }
-        roster.refresh()
 
         // Looked up per call, not captured: plugin-permissions may register after this runs, and a
         // reference taken now would stay null for the life of the proxy.
@@ -506,15 +512,9 @@ constructor(private val proxy: ProxyServer, private val logger: Logger) {
             ProxyCommand(proxyId, service, hops, messages, roster::remoteProxies),
         )
 
-        // Roster entries and remote rank snapshots can change between join events.
+        // Rank snapshots and tab entries can change between join events.
         proxy.scheduler
-            .buildTask(
-                this,
-                Runnable {
-                    roster.refresh()
-                    tab.refreshAll()
-                },
-            )
+            .buildTask(this, Runnable(tab::refreshAll))
             .delay(Duration.ofSeconds(TAB_REFRESH_SECONDS))
             .repeat(Duration.ofSeconds(TAB_REFRESH_SECONDS))
             .schedule()
@@ -714,7 +714,7 @@ constructor(private val proxy: ProxyServer, private val logger: Logger) {
     @Subscribe
     fun onLogin(event: PostLoginEvent) {
         discord?.controller?.resume(event.player.uniqueId)
-        bedrockRoster?.refresh()
+        bedrockRoster?.joined(event.player)
         tabList?.refresh(event.player)
         lookUpParty(event.player.uniqueId)
     }
@@ -757,7 +757,12 @@ constructor(private val proxy: ProxyServer, private val logger: Logger) {
     }
 
     @Subscribe
-    fun onShutdown(event: ProxyShutdownEvent) {
+    fun onShutdown(event: ProxyShutdownEvent): EventTask {
+        val rosterClosed = bedrockRoster?.close() ?: CompletableFuture.completedFuture(null)
+        return EventTask.resumeWhenComplete(rosterClosed.thenRun(::finishShutdown))
+    }
+
+    private fun finishShutdown() {
         discord?.close()
         discord = null
         welcome?.close()
@@ -766,7 +771,6 @@ constructor(private val proxy: ProxyServer, private val logger: Logger) {
         announcementTick?.cancel()
         announcementController?.close()
         announcementStore?.close()
-        bedrockRoster?.close()
         ProxyServiceRegistry.unregister(ProxyService::class.java)
         ProxyServiceRegistry.unregister(PlayerDisplayQuery::class.java)
         countSubscription?.let { natsHandler.unsubscribe(it) }
@@ -787,7 +791,8 @@ constructor(private val proxy: ProxyServer, private val logger: Logger) {
     }
 
     @Subscribe
-    fun onAnnouncementDisconnect(event: DisconnectEvent) {
+    fun onDisconnect(event: DisconnectEvent) {
+        bedrockRoster?.left(event.player)
         announcementController?.forget(event.player.uniqueId, event.player)
     }
 
